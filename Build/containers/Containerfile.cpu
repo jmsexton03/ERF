@@ -1,0 +1,50 @@
+# ERF on CPU, for x86_64 or aarch64 hosts (the image takes the build host's architecture). Built by build_erf_container.sh, which makes the
+# context: src/ (the dependency tarballs and erf-src.tar.gz) and this directory's files. Open MPI with its Fortran bindings (NetCDF-Fortran and
+# RRTMGP need them), parallel HDF5 and NetCDF, then one ERF build with erf_exec and fcompare. The last step runs check_image.sh's library check
+# and starts MPI both ways (one process, and mpirun with two), so an image whose MPI cannot start is not built.
+
+# Amazon Linux 2023 (the multi-architecture index; pin your own with `docker buildx imagetools inspect <image>`).
+ARG BASE=public.ecr.aws/amazonlinux/amazonlinux:2023@sha256:3e7b0ffe7af430d7af252a12ecb419209afb008e3a3552fab7474ae3e513bbda
+FROM ${BASE} AS build
+ARG JOBS=8
+ARG ERF_COMMIT
+ARG ERF_SRC_SHA256
+RUN dnf -y install gcc gcc-c++ gcc-gfortran make tar gzip bzip2 python3 python3-pip pkgconf-pkg-config zlib-devel libxml2-devel m4 \
+        hwloc-devel libevent-devel libatomic findutils diffutils git && dnf clean all
+RUN python3 -m pip install --no-cache-dir "cmake==3.31.10"
+COPY sources.sha256 build_deps.sh /containers/
+COPY src/ /src/
+RUN test -n "${ERF_COMMIT}" && cd /src && grep -v '^#' /containers/sources.sha256 | grep -E ' (openmpi|fftw|hdf5|netcdf)' | sha256sum -c - && \
+    echo "${ERF_SRC_SHA256}  erf-src.tar.gz" | sha256sum -c -
+
+RUN tar -xjf /src/openmpi-4.1.8.tar.bz2 -C /tmp && cd /tmp/openmpi-4.1.8 && \
+    ./configure --prefix=/opt/openmpi --without-verbs && make -j"${JOBS}" && make install && cd / && rm -rf /tmp/openmpi-4.1.8 && \
+    test -e /opt/openmpi/lib/libmpi_mpifh.so
+ENV PATH=/opt/openmpi/bin:$PATH LD_LIBRARY_PATH=/opt/openmpi/lib:/opt/deps/lib
+
+RUN JOBS=${JOBS} /containers/build_deps.sh
+# The cache file is copied here, after MPI and the dependencies, so changing it rebuilds only ERF.
+COPY erf_cpu.cmake /containers/
+RUN mkdir -p /tmp/erf && tar -xzf /src/erf-src.tar.gz -C /tmp/erf && \
+    cmake -S /tmp/erf -B /tmp/erf-build -C /containers/erf_cpu.cmake -DNETCDF_DIR=/opt/deps -DCMAKE_PREFIX_PATH=/opt/deps -DMPI_HOME=/opt/openmpi && \
+    cmake --build /tmp/erf-build -j"${JOBS}" --target erf_exec fcompare && \
+    install -D /tmp/erf-build/Exec/erf_exec /opt/erf/bin/erf_exec && \
+    install -D "$(find /tmp/erf-build -type f -name amrex_fcompare -perm -u+x | head -n 1)" /opt/erf/bin/fcompare && \
+    install -D /tmp/erf/Exec/RegTests/Couette_Poiseuille/inputs_couette_x /opt/erf/check/inputs && \
+    printf 'erf %s\nerf_src_sha256 %s\narch %s\n' "${ERF_COMMIT}" "${ERF_SRC_SHA256}" "$(uname -m)" > /opt/erf/BUILD && \
+    rm -rf /tmp/erf /tmp/erf-build /src
+
+FROM ${BASE}
+RUN dnf -y install bash zlib libxml2 hwloc-libs libevent libatomic libgfortran git tar gzip && dnf clean all
+COPY --from=build /opt/openmpi /opt/openmpi
+COPY --from=build /opt/deps/lib /opt/deps/lib
+COPY --from=build /opt/erf /opt/erf
+COPY check_image.sh /opt/erf/check/
+# The image has no ssh or rsh, and Open MPI's default launcher needs one even to start the local daemon a one-process run uses. One container
+# is one node, so the isolated launcher is the right one. Running as root is allowed, as in most container runs.
+ENV PATH=/opt/openmpi/bin:/opt/erf/bin:$PATH LD_LIBRARY_PATH=/opt/openmpi/lib:/opt/deps/lib \
+    OMPI_MCA_plm=isolated OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1 HDF5_USE_FILE_LOCKING=FALSE
+RUN ! ldd /opt/erf/bin/erf_exec /opt/erf/bin/fcompare | grep 'not found' && \
+    erf_exec --validate-input /dev/null --format=json 2>&1 | grep -qE '"application":"ERF"|Input file does not exist' && \
+    mpirun -np 2 /bin/true
+WORKDIR /run

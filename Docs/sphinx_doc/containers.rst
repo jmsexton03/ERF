@@ -197,3 +197,105 @@ Common Issues
     podman-hpc build -t erf:1.00 .
 
   Note that for this case, the period is mandatory. Here it does not denote the end of a sentence.
+
+.. _containers_script:
+
+Building a checked ERF image with a script
+==========================================
+
+``Build/containers/build_erf_container.sh`` builds an ERF image from one ERF commit and pinned dependencies, then
+checks it. It is the container counterpart of the ``Build/cmake*.sh`` scripts: one command, run from an ERF checkout.
+
+.. code:: shell
+
+   Build/containers/build_erf_container.sh --target cpu
+   Build/containers/build_erf_container.sh --target perlmutter-gpu --engine podman-hpc --jobs 16
+
+``--target cpu`` (the default) builds for the architecture of the machine it runs on, x86_64 or aarch64, with Open MPI.
+``--target perlmutter-gpu`` builds for the A100 GPUs of Perlmutter (``sm_80``, CUDA 13) with an MPICH that
+``podman-hpc run --mpi`` replaces with Cray MPICH, as in the sections above. ``--erf`` names the commit (default: the
+checkout's ``HEAD``), ``--erf-sha256`` stops the build unless the ERF source has a known hash, ``--engine`` picks
+``podman-hpc``, ``docker`` or ``podman``, ``--tag`` names the image and ``--no-check`` skips the checks. ``--help`` lists them.
+
+What the script does
+~~~~~~~~~~~~~~~~~~~~
+
+1. Downloads each dependency named in ``Build/containers/sources.urls`` and stops unless it matches its sha256 in
+   ``Build/containers/sources.sha256`` (MPICH 4.2.2 or Open MPI 4.1.8, FFTW 3.3.10, HDF5 1.14.6, NetCDF-C 4.9.3,
+   NetCDF-Fortran 4.6.2).
+2. Makes the ERF source as a tarball: a fresh clone of the checkout at the commit, with every submodule, packed so
+   that the same commit always gives the same file, and prints its sha256. Record it, and pass it back with
+   ``--erf-sha256`` to rebuild exactly the same source.
+3. Builds the image from ``Build/containers/Containerfile.cpu`` or ``Build/containers/Containerfile.perlmutter-gpu``.
+   Every base image is named by its digest, not only its tag, so a rebuild starts from the same image. MPI is built
+   with its Fortran bindings (NetCDF-Fortran and RRTMGP need them), then parallel HDF5 and NetCDF
+   (``Build/containers/build_deps.sh``; ERF's NetCDF interface needs parallel NetCDF even on one rank), then ERF with
+   the options in ``Build/containers/erf_cpu.cmake`` or ``Build/containers/erf_gpu_sm80.cmake``.
+4. Runs ``Build/containers/check_image.sh`` inside the image (``cpu`` only; the GPU image is checked on a GPU node,
+   below). It checks that ``ldd`` finds every library of ``erf_exec`` and ``fcompare``; that
+   ``erf_exec --validate-input`` accepts a regression deck (``Exec/RegTests/Couette_Poiseuille/inputs_couette_x``,
+   copied into the image); that a two-step run of the deck finishes on one rank and with ``mpirun`` on four, each writing
+   a plotfile with its ``job_info``; and that ``fcompare`` finds the two plotfiles equal. It prints ``CHECK PASS`` or
+   ``CHECK FAIL``.
+5. Prints a line naming the image, its id, the ERF commit and the source hash. Keep it with the runs made from the image.
+
+The CPU image sets ``OMPI_MCA_plm=isolated``: there is no ``ssh`` in it, and Open MPI's default launcher needs one even
+to start a single process. One container is one node.
+
+To check the GPU image on a Perlmutter GPU node:
+
+.. code:: shell
+
+   srun -N 1 -n 1 --gpus-per-node=1 podman-hpc run --rm --mpi --gpu erf:<commit>-perlmutter-gpu /opt/erf/check/check_image.sh
+
+Which pathways have been run
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A pathway marked *untested* has not been run with these files; it is not known to work.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 78
+
+   * - Pathway
+     - What has been run
+   * - CPU image, x86_64
+     - Built and checked with this script, as written here, on an x86_64 Linux workstation with ``docker`` (December 2026,
+       ERF ``837f10c0``): ``CHECK PASS``. ``--validate-input`` passed on the Couette deck; the two-step runs finished on one
+       rank and on four; ``fcompare -a`` found the two plotfiles equal (zero difference in every field). The ERF source
+       tarball was made twice with the same sha256. The image is about 0.14 GB. Nothing heavier than two steps of the
+       deck has been run in it.
+   * - CPU image, aarch64 (for example an AWS Graviton instance)
+     - *Untested with this file.* An image from a closely related recipe (Open MPI 4.1.8, the same dependency builds,
+       the isolated launcher) was built natively on a Graviton instance with ``docker buildx`` and checked there in
+       December 2026: ``erf_exec --validate-input`` passed on the Couette deck, and two-step runs finished on one and four
+       ranks. Build on the Arm machine itself; building for Arm on x86 through emulation has not been tried.
+   * - A thin image built on top of an ERF image (``FROM <image>@sha256:<digest>`` plus ``COPY``, no ``RUN``)
+     - *Untested.* No such image has been built yet.
+   * - Perlmutter GPU (``--target perlmutter-gpu``)
+     - *Untested with this file.* The recipe it is cut down from (the same MPICH 4.2.2 build and checks, CUDA 13,
+       ``sm_80``, three executables) was built with ``podman-hpc`` on a Perlmutter compute node in November 2026 and ran on
+       two GPU nodes with Cray MPICH, with GPU-aware MPI on and off; a radiation check (RRTMGP every step, one GPU and
+       four) passed. A comparison of that image's results against a native Perlmutter build has not been run. An earlier
+       CUDA 13 image matched a native build with ``fcompare`` at smoke scale.
+   * - Polaris (ALCF)
+     - *Untested with these files.* Earlier Apptainer images of ERF ran on Polaris with both the image's MPI and the
+       host's, and matched Perlmutter native results to about 1e-12 in the thermodynamic fields and 1e-9 in the
+       velocities. A native Polaris build with Kokkos 5.1.0 and CUDA 13 crashed at RRTMGP's first call with radiation on;
+       an image with Kokkos 4.5.1 ran through it. Neither target here is built for Polaris.
+   * - Aurora (ALCF)
+     - *Untested.* No ERF container has been built or run on Aurora; there is no SYCL target here.
+
+Running the image from a login node or a tool server
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When something on a facility login node starts the container -- a batch script, a command line, or a tool server
+that an agent uses (an MCP server, for example) -- keep the container narrower than the program that starts it:
+
+* Run it under your own facility identity. Put no cloud credentials, tokens or API keys into the image or its
+  environment; the image needs none to build or run ERF.
+* Let the program on the login node provide the tools. The container runs ERF on the files mounted into it, and
+  reaches no other service on its own.
+
+A token in a container's environment is readable by everything the container runs, including any shell an agent
+opens in it.

@@ -1,0 +1,52 @@
+# ERF for Perlmutter's A100 GPUs (sm_80), CUDA 13. Built by build_erf_container.sh --target perlmutter-gpu (on a login node with
+# podman-hpc, or anywhere with docker). MPICH 4.2.2 is built in the image with the ABI that `podman-hpc run --mpi` replaces with Cray MPICH at
+# run time (libmpi.so.12, libmpifort.so.12; the build checks both). The build node needs no GPU.
+
+ARG BASE_DEVEL=docker.io/nvidia/cuda:13.0.3-devel-ubuntu24.04@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266
+ARG BASE_RUN=docker.io/nvidia/cuda:13.0.3-base-ubuntu24.04@sha256:7c7413a56200486f71f181cad9310f6fd31b6bb21816ade15fc9c1e1e927a5c1
+FROM ${BASE_DEVEL} AS build
+ARG JOBS=8
+ARG ERF_COMMIT
+ARG ERF_SRC_SHA256
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      gcc g++ gfortran make perl file cmake python3 pkg-config git ca-certificates zlib1g-dev libxml2-dev && rm -rf /var/lib/apt/lists/*
+ENV PATH=/usr/local/cuda/bin:$PATH
+COPY sources.sha256 build_deps.sh /containers/
+COPY src/ /src/
+RUN test -n "${ERF_COMMIT}" && cd /src && grep -v '^#' /containers/sources.sha256 | grep -E ' (mpich|fftw|hdf5|netcdf)' | sha256sum -c - && \
+    echo "${ERF_SRC_SHA256}  erf-src.tar.gz" | sha256sum -c -
+
+RUN cd /src && tar -xzf mpich-4.2.2.tar.gz && cd mpich-4.2.2 && \
+    ./configure --prefix=/opt/mpich --enable-fortran=all FC=gfortran --with-device=ch3 --enable-shared --disable-static && \
+    make -j"${JOBS}" && make install && cd .. && rm -rf mpich-4.2.2 && \
+    readelf -d /opt/mpich/lib/libmpi.so | grep -q 'SONAME.*libmpi\.so\.12' && \
+    readelf -d /opt/mpich/lib/libmpifort.so | grep -q 'SONAME.*libmpifort\.so\.12'
+ENV PATH=/opt/mpich/bin:$PATH LD_LIBRARY_PATH=/opt/mpich/lib
+
+RUN JOBS=${JOBS} /containers/build_deps.sh
+# The cache file is copied here, after MPI and the dependencies, so changing it rebuilds only ERF.
+COPY erf_gpu_sm80.cmake /containers/
+RUN mkdir -p /tmp/erf && tar -xzf /src/erf-src.tar.gz -C /tmp/erf && \
+    cmake -S /tmp/erf -B /tmp/erf-build -C /containers/erf_gpu_sm80.cmake -DNETCDF_DIR=/opt/deps -DCMAKE_PREFIX_PATH=/opt/deps && \
+    cmake --build /tmp/erf-build -j"${JOBS}" --target erf_exec fcompare && \
+    install -D /tmp/erf-build/Exec/erf_exec /opt/erf/bin/erf_exec && \
+    install -D "$(find /tmp/erf-build -type f -name amrex_fcompare -perm -u+x | head -n 1)" /opt/erf/bin/fcompare && \
+    install -D /tmp/erf/Exec/RegTests/Couette_Poiseuille/inputs_couette_x /opt/erf/check/inputs && \
+    printf 'erf %s\nerf_src_sha256 %s\narch x86_64 sm_80\n' "${ERF_COMMIT}" "${ERF_SRC_SHA256}" > /opt/erf/BUILD && \
+    rm -rf /tmp/erf /tmp/erf-build /src
+# The binary holds sm_80 device code and no other.
+RUN cuobjdump --list-elf /opt/erf/bin/erf_exec | tee /opt/erf/cuobjdump.txt | grep -q 'sm_80' && ! grep -v 'sm_80' /opt/erf/cuobjdump.txt | grep -q '\.cubin'
+
+FROM ${BASE_RUN}
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      libcurand-13-0 libcusparse-13-0 libnvjitlink-13-0 libxml2 zlib1g libgfortran5 && rm -rf /var/lib/apt/lists/*
+COPY --from=build /opt/mpich /opt/mpich
+COPY --from=build /opt/deps/lib /opt/deps/lib
+COPY --from=build /opt/erf /opt/erf
+COPY check_image.sh /opt/erf/check/
+RUN printf '%s\n' /opt/mpich/lib /opt/deps/lib > /etc/ld.so.conf.d/erf.conf && ldconfig
+ENV PATH=/opt/mpich/bin:/opt/erf/bin:$PATH HDF5_USE_FILE_LOCKING=FALSE
+# libcuda.so.1 comes from the host's driver at run time (podman-hpc --gpu), so it is the one library allowed to be missing here.
+RUN ! ldd /opt/erf/bin/erf_exec | grep 'not found' | grep -v 'libcuda\.so\.1 '
+ENTRYPOINT []
+WORKDIR /run

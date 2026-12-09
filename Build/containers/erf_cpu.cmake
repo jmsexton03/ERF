@@ -1,0 +1,27 @@
+# ERF on CPU with MPI, parallel NetCDF and HDF5, RRTMGP, FFT and fcompare; no GPU backend. Used as: cmake -C erf_cpu.cmake.
+# The compilers are MPI's wrappers' compilers (gcc, g++); the dependencies are under /opt/deps (build_deps.sh).
+set(CMAKE_BUILD_TYPE Release CACHE STRING "")
+set(ERF_DIM 3 CACHE STRING "")
+set(CMAKE_C_COMPILER gcc CACHE STRING "")
+set(CMAKE_CXX_COMPILER g++ CACHE STRING "")
+set(ERF_PRECISION DOUBLE CACHE STRING "")
+set(ERF_ENABLE_MPI ON CACHE BOOL "")
+set(ERF_ENABLE_OPENMP OFF CACHE BOOL "")
+set(ERF_ENABLE_CUDA OFF CACHE BOOL "")
+set(ERF_ENABLE_HIP OFF CACHE BOOL "")
+set(ERF_ENABLE_SYCL OFF CACHE BOOL "")
+set(ERF_ENABLE_NETCDF ON CACHE BOOL "")
+set(ERF_ENABLE_HDF5 ON CACHE BOOL "")
+set(ERF_ENABLE_RRTMGP ON CACHE BOOL "")
+set(ERF_ENABLE_FFT ON CACHE BOOL "")
+set(ERF_ENABLE_FCOMPARE ON CACHE BOOL "")
+set(ERF_ENABLE_NOAHMP OFF CACHE BOOL "")
+set(ERF_ENABLE_TESTS OFF CACHE BOOL "")
+set(ERF_ENABLE_DOCUMENTATION OFF CACHE BOOL "")
+set(HDF5_PREFER_PARALLEL ON CACHE BOOL "")
+set(AMReX_MPI_THREAD_MULTIPLE OFF CACHE BOOL "")
+# The source is a tarball with no .git: ERF's own version lookup stays off, but RRTMGP's build may fetch a dependency with git, which needs git's path.
+set(CMAKE_DISABLE_FIND_PACKAGE_Git ON CACHE BOOL "")
+set(GIT_FOUND FALSE CACHE BOOL "")   # AMReX's version lookup tests GIT_FOUND; left undefined, its if() has no argument and the configure stops
+set(Git_FOUND FALSE CACHE BOOL "")
+set(GIT_EXECUTABLE /usr/bin/git CACHE FILEPATH "")
